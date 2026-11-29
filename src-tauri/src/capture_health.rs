@@ -1,8 +1,32 @@
-use std::{collections::HashMap, net::IpAddr};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 const TRAFFIC_FRESHNESS_MS: u64 = 30_000;
 const IDLE_ROUTE_CHECK_MS: u64 = 15_000;
 const ABSENCE_CONFIRMATION_POLLS: u8 = 3;
+
+/// Share the OS permission probe across the tray, window, and diagnostic heartbeat.
+#[derive(Default)]
+pub struct PermissionStatusCache(Mutex<Option<(Instant, bool)>>);
+
+impl PermissionStatusCache {
+    pub fn read(&self, allow_cached: bool, probe: impl FnOnce() -> bool) -> bool {
+        let mut last = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((checked, ready)) = *last {
+            let lifetime = Duration::from_secs(if ready { 30 } else { 3 });
+            if allow_cached && checked.elapsed() < lifetime {
+                return ready;
+            }
+        }
+        let ready = probe();
+        *last = Some((Instant::now(), ready));
+        ready
+    }
+}
 
 /// Socket lifetime alone cannot prove that the current game is being captured.
 /// Each observed WebSocket belongs to the game process that opened it.
@@ -92,6 +116,17 @@ impl IdleRouteWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_polls_share_results_but_explicit_checks_and_expiry_reprobe() {
+        let cache = PermissionStatusCache::default();
+        assert!(cache.read(true, || true));
+        assert!(cache.read(true, || panic!("repeated OS check")));
+        assert!(!cache.read(false, || false));
+        assert!(!cache.read(true, || panic!("ignored refreshed result")));
+        cache.0.lock().unwrap().as_mut().unwrap().0 = Instant::now() - Duration::from_secs(31);
+        assert!(cache.read(true, || true));
+    }
 
     #[test]
     fn dns_rotation_does_not_hide_an_existing_match_from_the_safety_check() {

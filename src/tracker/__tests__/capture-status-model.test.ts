@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { BackgroundSettings } from '../BackgroundSettings.js';
+import { pollTrackerEnvironment } from '../environment-polling.js';
 import { captureIndicator, visibleCaptureError, recordingNotice } from '../capture-status-model.js';
 import type { TrackerEnvironment } from '../types.js';
 
@@ -49,6 +54,20 @@ assert.equal(recordingNotice(firstInstall, false, firstInstall.capture.lastError
 assert.equal(recordingNotice(environment(), true, 'Resource temporarily unavailable (os error 35)', null), null);
 assert.equal(recordingNotice(environment(), false, 'Resource temporarily unavailable (os error 35)', null), 'Recording needs attention. Open Settings for recovery steps.');
 assert.match(recordingNotice(environment(), false, null, 'TCG Live rejected the local capture certificate: CertificateUnknown')!, /TCG Live couldn’t connect to the recorder/);
+const directPlayNotice = 'TCG Live rejected Trace’s recording certificate. Between matches, choose Pause recording in Trace, quit Live, then quit Trace. Reopen only Live to play without recording.';
+assert.equal(recordingNotice(environment(), false, null, directPlayNotice), directPlayNotice);
+const settingsHelp = (lastError: string) => renderToStaticMarkup(createElement(BackgroundSettings, {
+  environment: environment({ lastError }), onCapture: () => {},
+}));
+const certificateHelp = settingsHelp(directPlayNotice);
+assert.ok(certificateHelp.includes(directPlayNotice));
+assert.doesNotMatch(certificateHelp, /quit and reopen Trace|Connection details/);
+const routeHelp = settingsHelp('Route unavailable');
+assert.match(routeHelp, /quit and reopen Trace/);
+assert.match(routeHelp, /Connection details.*Route unavailable/);
+assert.equal(visibleCaptureError(environment({ enabled: false, lastError: directPlayNotice })), null);
+assert.equal(visibleCaptureError(environment({ clientAttached: true, lastError: directPlayNotice })), null);
+assert.equal(recordingNotice(environment(), false, null, 'TCG Live’s TLS handshake with Trace failed: connection reset'), 'Recording needs attention. Open Settings for recovery steps.');
 const lostRecording = environment({ lastError: 'Recording fell behind. Part of this game may be missing. Game traffic is still being forwarded.' });
 assert.deepEqual(captureIndicator(lostRecording), { label: 'Attention', tone: 'error' });
 assert.match(recordingNotice(lostRecording, false, null, visibleCaptureError(lostRecording))!, /Part of this game may be missing\. Finish your game before restarting Trace/);
@@ -97,3 +116,38 @@ for (const failed of [{ observerRunning: false }, { routeActive: false }]) {
   assert.deepEqual(captureIndicator(stale), { label: 'Attention', tone: 'error' });
   assert.equal(visibleCaptureError(stale), 'Capture unavailable');
 }
+
+
+test('status checks wait for completion and discard superseded results', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const clock = context.mock.timers;
+  const pending: Array<{ resolve: (value: TrackerEnvironment) => void; reject: () => void }> = [];
+  const received: TrackerEnvironment[] = [];
+  const polling = pollTrackerEnvironment(() => new Promise((resolve, reject) => {
+    pending.push({ resolve, reject });
+  }), status => received.push(status));
+  const snapshot = environment();
+
+  clock.tick(0);
+  clock.tick(30_000);
+  assert.equal(pending.length, 1, 'a slow native check cannot accumulate more calls');
+  polling.invalidate(); // Settings returned a newer capture state.
+  pending[0].resolve(snapshot);
+  await Promise.resolve();
+  assert.equal(received.length, 0);
+  clock.tick(3000);
+  pending[1].reject();
+  await Promise.resolve();
+  clock.tick(3000);
+  pending[2].resolve(snapshot);
+  await Promise.resolve();
+  assert.deepEqual(received, [snapshot], 'polling recovers after a transient failure');
+
+  clock.tick(3000);
+  polling.stop();
+  pending[3].resolve(snapshot);
+  await Promise.resolve();
+  clock.tick(30_000);
+  assert.equal(received.length, 1, 'an unmounted component receives no late response');
+  assert.equal(pending.length, 4, 'cleanup prevents further native calls');
+});

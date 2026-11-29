@@ -206,7 +206,7 @@ async fn tracker_environment(app: tauri::AppHandle) -> Result<TrackerEnvironment
             client_running: pid.is_some(),
             pid,
             capture_mode: capture_mode(),
-            capture: capture::status(&app),
+            capture: capture::polled_status(&app, pid),
         }
     })
     .await
@@ -708,8 +708,12 @@ pub fn run() {
             let diagnostics_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
-                    let status = capture::status(&diagnostics_app);
-                    diagnostics_cloud.report_diagnostics(status, &diagnostics_storage).await;
+                    let app = diagnostics_app.clone();
+                    if let Ok(status) = tauri::async_runtime::spawn_blocking(move || {
+                        capture::polled_status(&app, pokemon_client_pid())
+                    }).await {
+                        diagnostics_cloud.report_diagnostics(status, &diagnostics_storage).await;
+                    }
                     tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 }
             });

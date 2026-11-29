@@ -49,6 +49,10 @@ pub fn status(app: &AppHandle) -> CaptureStatus {
     }
 }
 
+pub fn polled_status(app: &AppHandle, _client_pid: Option<u32>) -> CaptureStatus {
+    status(app)
+}
+
 pub fn recent_operations(_app: &AppHandle) -> Vec<CapturedOperation> {
     Vec::new()
 }

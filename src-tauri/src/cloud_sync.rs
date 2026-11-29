@@ -121,7 +121,9 @@ impl CloudSync {
         let Ok(mut segments) = url.path_segments_mut() else { return; };
         segments.extend(["v1", "diagnostics"]);
         drop(segments);
-        let counts = storage.cloud_sync_counts().ok();
+        let storage = storage.clone();
+        let counts = tauri::async_runtime::spawn_blocking(move || storage.cloud_sync_counts().ok())
+            .await.ok().flatten();
         let payload = json!({
             "schema": 1,
             "appVersion": env!("CARGO_PKG_VERSION"),

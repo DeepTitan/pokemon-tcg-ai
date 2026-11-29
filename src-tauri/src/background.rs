@@ -255,7 +255,9 @@ pub fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         loop {
             let status_app = app.clone();
             let Ok(status) =
-                tauri::async_runtime::spawn_blocking(move || crate::capture::status(&status_app))
+                tauri::async_runtime::spawn_blocking(move || {
+                    crate::capture::polled_status(&status_app, crate::pokemon_client_pid())
+                })
                     .await
             else {
                 break;

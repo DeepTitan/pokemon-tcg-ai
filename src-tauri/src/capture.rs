@@ -90,6 +90,7 @@ pub struct CaptureState {
     pub waiting_for_match_end: AtomicBool,
     pub match_in_progress: AtomicBool,
     pub client_connections: AtomicU64,
+    permission_status: crate::capture_health::PermissionStatusCache,
     activity: Mutex<crate::capture_health::CaptureActivity>,
     recording_health: Mutex<Arc<RecordingHealth>>,
     inspection_budget: Arc<InspectionBudget>,
@@ -240,13 +241,8 @@ fn ca_paths(app: &AppHandle) -> Result<CaptureAuthorityPaths, String> {
     })
 }
 
-fn ensure_ca(app: &AppHandle) -> Result<CaptureAuthorityPaths, String> {
-    let paths = ca_paths(app)?;
-    let directory = paths
-        .root_cert
-        .parent()
-        .ok_or("Invalid capture directory")?;
-    if paths.root_cert.exists()
+fn authority_is_current(paths: &CaptureAuthorityPaths) -> bool {
+    paths.root_cert.exists()
         && paths.issuer_cert.exists()
         && paths.issuer_key.exists()
         && {
@@ -259,10 +255,15 @@ fn ensure_ca(app: &AppHandle) -> Result<CaptureAuthorityPaths, String> {
                 true
             }
         }
-        && directory.join(CERTIFICATE_VERSION_MARKER).exists()
-    {
+        && paths.root_cert.with_file_name(CERTIFICATE_VERSION_MARKER).exists()
+}
+
+fn ensure_ca(app: &AppHandle) -> Result<CaptureAuthorityPaths, String> {
+    let paths = ca_paths(app)?;
+    if authority_is_current(&paths) {
         return Ok(paths);
     }
+    let directory = paths.root_cert.parent().ok_or("Invalid capture directory")?;
     fs::create_dir_all(directory).map_err(|error| error.to_string())?;
 
     // Earlier builds used a login-keychain trust entry. Unity's WebSocket stack
@@ -394,6 +395,10 @@ fn trust_domain_contains(app: &AppHandle, cert_path: &PathBuf, admin_domain: boo
     let Ok(export_path) = capture_dir(app).map(|path| path.join(export_name)) else {
         return false;
     };
+    // A user-initiated setup check can run while a background poll is reading
+    // the same exported plist. Keep its entire export/read/remove cycle together.
+    static TRUST_EXPORT: Mutex<()> = Mutex::new(());
+    let _export_guard = TRUST_EXPORT.lock().unwrap_or_else(|error| error.into_inner());
     let _ = fs::remove_file(&export_path);
     let mut export = Command::new("/usr/bin/security");
     export.arg("trust-settings-export");
@@ -695,16 +700,23 @@ fn certificate_installed(cert_path: &PathBuf) -> bool {
 }
 
 fn certificate_ready(app: &AppHandle) -> bool {
-    let Ok(paths) = ensure_ca(app) else {
+    let Ok(paths) = ca_paths(app) else {
         return false;
     };
-    certificate_installed(&paths.root_cert)
+    authority_is_current(&paths)
+        && certificate_installed(&paths.root_cert)
         && certificate_has_trust(app, &paths.root_cert)
         && mono_certificate_ready(&paths.root_cert)
 }
 
 pub fn permission_ready(app: &AppHandle) -> bool {
-    certificate_ready(app) && privileged::helper_ready()
+    read_permission(app, false)
+}
+
+fn read_permission(app: &AppHandle, allow_cached: bool) -> bool {
+    app.state::<Arc<CaptureState>>().permission_status.read(allow_cached, || {
+        certificate_ready(app) && privileged::helper_ready()
+    })
 }
 
 fn stage_apple_tls_provider(app: &AppHandle) -> Result<(), String> {
@@ -774,12 +786,19 @@ pub fn request_permission(app: &AppHandle) -> Result<CaptureStatus, String> {
 }
 
 pub fn status(app: &AppHandle) -> CaptureStatus {
+    status_with_permission(app, crate::pokemon_client_pid(), permission_ready(app))
+}
+
+pub fn polled_status(app: &AppHandle, client_pid: Option<u32>) -> CaptureStatus {
+    status_with_permission(app, client_pid, read_permission(app, true))
+}
+
+fn status_with_permission(app: &AppHandle, client_pid: Option<u32>, permission_ready: bool) -> CaptureStatus {
     let state = app.state::<Arc<CaptureState>>();
-    let client_pid = crate::pokemon_client_pid();
     let recording_error = state.recording_health.lock().ok()
         .and_then(|health| health.error()).map(str::to_owned);
     CaptureStatus {
-        permission_ready: permission_ready(app),
+        permission_ready,
         enabled: state.enabled.load(Ordering::Relaxed) && !state.recording_paused.load(Ordering::Relaxed),
         observer_running: state.observer_running.load(Ordering::Relaxed),
         route_active: state.route_active.load(Ordering::Relaxed),
@@ -906,48 +925,39 @@ fn is_pokemon_host(host: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+#[path = "connect_deadline.rs"]
+mod connect_deadline;
+
+#[cfg(target_os = "macos")]
 fn connect_upstream_blocking(addresses: Vec<SocketAddr>) -> Result<StdTcpStream, String> {
-    let mut last_error = None;
-    for address in addresses {
-        for port in UPSTREAM_PORT_START..=UPSTREAM_PORT_END {
-            let domain = if address.is_ipv4() {
-                Domain::IPV4
-            } else {
-                Domain::IPV6
-            };
-            let socket = match Socket::new(domain, Type::STREAM, Some(Protocol::TCP)) {
-                Ok(socket) => socket,
-                Err(error) => {
-                    last_error = Some(error.to_string());
-                    continue;
-                }
-            };
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    connect_deadline::connect(
+        &addresses,
+        UPSTREAM_PORT_START..=UPSTREAM_PORT_END,
+        deadline,
+        Instant::now,
+        |address, port, address_deadline| {
+            let domain = if address.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 };
+            let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
             let _ = socket.set_reuse_address(true);
-            let bind_address = match address.ip() {
-                IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
-                IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port),
+            let local_ip = if address.is_ipv4() {
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED)
             };
-            if let Err(error) = socket.bind(&bind_address.into()) {
-                last_error = Some(error.to_string());
-                continue;
+            socket.bind(&SocketAddr::new(local_ip, port).into())?;
+            let remaining = address_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::ErrorKind::TimedOut.into());
             }
-            match socket.connect(&address.into()) {
-                Ok(()) => {
-                    let stream: StdTcpStream = socket.into();
-                    stream.set_nonblocking(true).map_err(|error| {
-                        format!("Could not set the upstream socket nonblocking: {error}")
-                    })?;
-                    return Ok(stream);
-                }
-                Err(error) => {
-                    last_error = Some(format!(
-                        "Could not connect to {address} from reserved port {port}: {error}"
-                    ))
-                }
-            }
-        }
-    }
-    Err(last_error.unwrap_or_else(|| "Could not connect to a Pokémon game server.".to_owned()))
+            socket.connect_timeout(&address.into(), remaining)?;
+            socket.set_nonblocking(true)?;
+            Ok(socket.into())
+        },
+    )
+    .map_err(|error| format!("Could not connect to a Pokémon game server: {error}"))
 }
 
 #[cfg(target_os = "windows")]
@@ -1335,25 +1345,52 @@ where
     Ok(())
 }
 
+const CERTIFICATE_RECOVERY: &str = "TCG Live rejected Trace’s recording certificate. Between matches, choose Pause recording in Trace, quit Live, then quit Trace. Reopen only Live to play without recording.";
+
+struct ConnectionFailure {
+    diagnostic: String,
+    recovery: Option<&'static str>,
+}
+
+impl From<String> for ConnectionFailure {
+    fn from(diagnostic: String) -> Self {
+        Self { diagnostic, recovery: None }
+    }
+}
+
+fn client_handshake_failure(error: std::io::Error) -> ConnectionFailure {
+    use rustls::AlertDescription::*;
+
+    let tls_error = error.get_ref().and_then(|cause| cause.downcast_ref::<rustls::Error>());
+    match tls_error {
+        Some(rustls::Error::AlertReceived(
+            BadCertificate | UnsupportedCertificate | CertificateRevoked | CertificateExpired
+            | CertificateUnknown | UnknownCA | CertificateUnobtainable | BadCertificateStatusResponse
+            | BadCertificateHashValue,
+        )) => ConnectionFailure {
+            diagnostic: format!("TCG Live rejected the local capture certificate: {error}"),
+            recovery: Some(CERTIFICATE_RECOVERY),
+        },
+        _ => format!("TCG Live’s TLS handshake with Trace failed: {error}").into(),
+    }
+}
+
 async fn observe_connection(
     stream: TcpStream,
     acceptor: TlsAcceptor,
     connector: TlsConnector,
     recorder: Recorder,
-) -> Result<(), String> {
+) -> Result<(), ConnectionFailure> {
     let client_pid = crate::pokemon_client_pid();
-    let client = acceptor
-        .accept(stream)
-        .await
-        .map_err(|error| format!("TCG Live rejected the local capture certificate: {error}"))?;
+    let client = acceptor.accept(stream).await.map_err(client_handshake_failure)?;
     let host = client
         .get_ref()
         .1
         .server_name()
         .map(str::to_owned)
-        .ok_or("TCG Live did not provide a TLS server name.")?;
+        .ok_or_else(|| "TCG Live did not provide a TLS server name.".to_owned())?;
     if !is_pokemon_host(&host) {
-        return Err(format!("Refused to inspect non-Pokémon host {host}."));
+        return Err(format!("Refused to inspect non-Pokémon host {host}.").into());
     }
     let upstream = connect_upstream(&host, &recorder.state).await?;
     let server_name = ServerName::try_from(host.clone())
@@ -1368,7 +1405,7 @@ async fn observe_connection(
         .state
         .activity
         .lock()
-        .map_err(|_| "Capture activity lock failed")?
+        .map_err(|_| "Capture activity lock failed".to_owned())?
         .opened(client_pid);
     recorder
         .state
@@ -1381,7 +1418,7 @@ async fn observe_connection(
         state: recorder.state.clone(),
         id,
     };
-    forward_and_inspect(client, server, recorder, host, &connection).await
+    forward_and_inspect(client, server, recorder, host, &connection).await.map_err(Into::into)
 }
 
 fn connection_error_needs_attention(error: &str, healthy_connections: u64) -> bool {
@@ -1484,7 +1521,8 @@ async fn run_observer(
                 let connector = connector.clone();
                 let recorder = recorder.clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Err(error) = observe_connection(stream, acceptor, connector, recorder.clone()).await {
+                    if let Err(failure) = observe_connection(stream, acceptor, connector, recorder.clone()).await {
+                        let ConnectionFailure { diagnostic: error, recovery } = failure;
                         let client_pid = crate::pokemon_client_pid();
                         let healthy_connections = u64::from(recorder.state.activity.lock()
                             .is_ok_and(|activity| activity.is_live(client_pid, now_millis())));
@@ -1504,7 +1542,7 @@ async fn run_observer(
                             // app red unless every capture connection is down.
                             if needs_attention {
                                 if let Ok(mut last_error) = recorder.state.last_error.lock() {
-                                    *last_error = Some(error);
+                                    *last_error = Some(recovery.map(str::to_owned).unwrap_or(error));
                                 }
                             }
                         }
@@ -1992,6 +2030,54 @@ mod tests {
     #[test]
     fn mono_store_hash_matches_openssl_subject_hash() {
         assert_eq!(super::mono_subject_hash(), "bfb0f28f");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_connector_reaches_a_working_server_after_connection_refusal() {
+        use std::net::{Ipv4Addr, SocketAddr};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // A bound, non-listening socket reserves a port that will refuse TCP connections.
+        let refused = super::Socket::new(super::Domain::IPV4, super::Type::STREAM, None).unwrap();
+        refused.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into()).unwrap();
+        let refused_address = refused.local_addr().unwrap().as_socket().unwrap();
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addresses = vec![refused_address, listener.local_addr().unwrap()];
+        let client = tokio::task::spawn_blocking(move || super::connect_upstream_blocking(addresses))
+            .await.unwrap().unwrap();
+        let mut client = tokio::net::TcpStream::from_std(client).unwrap();
+        let (mut peer, source) = listener.accept().await.unwrap();
+        assert!((super::UPSTREAM_PORT_START..=super::UPSTREAM_PORT_END).contains(&source.port()));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            client.write_u8(42).await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), 42);
+            peer.write_u8(24).await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), 24);
+        }).await.unwrap();
+    }
+
+    #[test]
+    fn only_client_certificate_alerts_offer_direct_play() {
+        use super::rustls::{AlertDescription, Error};
+
+        for alert in [AlertDescription::CertificateUnknown, AlertDescription::UnknownCA] {
+            let failure = super::client_handshake_failure(io::Error::new(
+                io::ErrorKind::InvalidData, Error::AlertReceived(alert),
+            ));
+            assert_eq!(failure.recovery, Some(super::CERTIFICATE_RECOVERY));
+            assert!(failure.diagnostic.contains(&format!("{alert:?}")));
+        }
+        for error in [
+            io::Error::from(io::ErrorKind::ConnectionReset),
+            io::Error::from(io::ErrorKind::UnexpectedEof),
+            io::Error::new(io::ErrorKind::InvalidData, "received fatal alert: CertificateUnknown"),
+            io::Error::new(io::ErrorKind::InvalidData, Error::AlertReceived(AlertDescription::HandshakeFailure)),
+        ] {
+            let failure = super::client_handshake_failure(error);
+            assert!(failure.recovery.is_none());
+            assert!(failure.diagnostic.contains("TLS handshake"));
+        }
     }
 
     #[test]

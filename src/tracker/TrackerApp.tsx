@@ -51,6 +51,7 @@ import { normalizeSetupReview } from './setup-action-model.js';
 import { deriveReviewTurnStatus, type PlayerTurnStatus } from './turn-status-model.js';
 import { capturedAtIso, collectCardSourceIds, finalizeReviewForClientExit, matchSummaryFromReview, operationKey, recordingSummaryFromOperation, REDUCER_VERSION } from './match-storage.js';
 import { initialClientLifecycleState, observeClientLifecycle } from './client-lifecycle-model.js';
+import { pollTrackerEnvironment } from './environment-polling.js';
 import { captureIndicator, visibleCaptureError, recordingNotice } from './capture-status-model.js';
 import { archiveMatchup, formatMatchDuration, formatPrizeScore } from './archive-summary-model.js';
 import { formatSignedRatingChange, liveRankDisplay } from './rating-model.js';
@@ -721,6 +722,11 @@ export default function TrackerApp() {
     clientInstalled: false, clientRunning: false, pid: null, captureMode: 'existing-client',
     capture: { permissionReady: false, enabled: false, observerRunning: false, routeActive: false, clientAttached: false, waitingForMatchEnd: false, matchInProgress: false, frameCount: 0, operationCount: 0, lastError: null, observerPort: 8899 },
   });
+  const environmentPolling = useRef<ReturnType<typeof pollTrackerEnvironment>>();
+  const applyCaptureStatus = useCallback((capture: TrackerEnvironment['capture']) => {
+    environmentPolling.current?.invalidate();
+    setEnvironment(current => ({ ...current, capture }));
+  }, []);
   const [safetyDismissed, setSafetyDismissed] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [upgrade, setUpgrade] = useState<{ feature: 'archive' | 'pro' | 'share'; summary?: MatchSummary } | null>(null);
@@ -1088,28 +1094,22 @@ export default function TrackerApp() {
   }, [commitReview, displayReview, upsertSummary]);
 
   useEffect(() => {
-    let active = true;
-    const refresh = async () => {
-      try {
-        const next = await getTrackerEnvironment();
-        if (active) {
-          const observation = observeClientLifecycle(clientLifecycleRef.current, next.clientRunning, next.pid);
-          clientLifecycleRef.current = observation.state;
-          if (observation.clientExited) finalizeActiveMatchForClientExit();
-          setEnvironment(next);
-          if (isTauri() && !sharedMode && !setupPrompted.current) {
-            setupPrompted.current = true;
-            let acknowledged = false;
-            try { acknowledged = localStorage.getItem(CAPTURE_DISCLOSURE_KEY) === 'acknowledged'; }
-            catch { /* First-run setup remains available without browser storage. */ }
-            if (shouldOfferInitialSetup(next, acknowledged)) setShowSetup(true);
-          }
-        }
-      } catch { /* Browser preview has no native process access. */ }
-    };
-    void refresh();
-    const timer = window.setInterval(refresh, 1500);
-    return () => { active = false; window.clearInterval(timer); };
+    if (sharedMode || !isTauri()) return;
+    const polling = pollTrackerEnvironment(getTrackerEnvironment, next => {
+      const observation = observeClientLifecycle(clientLifecycleRef.current, next.clientRunning, next.pid);
+      clientLifecycleRef.current = observation.state;
+      if (observation.clientExited) finalizeActiveMatchForClientExit();
+      setEnvironment(next);
+      if (!setupPrompted.current) {
+        setupPrompted.current = true;
+        let acknowledged = false;
+        try { acknowledged = localStorage.getItem(CAPTURE_DISCLOSURE_KEY) === 'acknowledged'; }
+        catch { /* First-run setup remains available without browser storage. */ }
+        if (shouldOfferInitialSetup(next, acknowledged)) setShowSetup(true);
+      }
+    });
+    environmentPolling.current = polling;
+    return () => { polling.stop(); environmentPolling.current = undefined; };
   }, [finalizeActiveMatchForClientExit, sharedMode]);
 
   useEffect(() => {
@@ -1460,11 +1460,11 @@ export default function TrackerApp() {
     setBusy(true);
     try {
       const capture = environment.capture.enabled ? await stopTracking() : await startTracking();
-      setEnvironment((current) => ({ ...current, capture }));
+      applyCaptureStatus(capture);
       setNotice(capture.enabled ? 'Automatic capture is on. Your next match will appear in the archive.' : 'Automatic capture is paused. No new operations will be retained.');
     } catch (caught) { setError(caught instanceof Error ? caught.message : String(caught)); }
     finally { setBusy(false); }
-  }, [environment.capture.permissionReady, environment.capture.enabled]);
+  }, [applyCaptureStatus, environment.capture.permissionReady, environment.capture.enabled]);
 
   const dismissSetup = useCallback(() => {
     setupPrompted.current = true;
@@ -1776,9 +1776,9 @@ export default function TrackerApp() {
       {!timelineOpen && <button className="panel-restore-button timeline-restore-button" type="button" aria-label="Open game log" aria-expanded="false" title="Open game log" onClick={() => setTimelineOpen(true)}><List size={22} weight="bold" /></button>}
 
       {!sharedMode && environment.capture.waitingForMatchEnd && !safetyDismissed && !showSetup && !showSettings && <div className="capture-safety-backdrop"><section className="capture-safety-dialog" role="alertdialog" aria-modal="true" aria-labelledby="capture-safety-title" aria-describedby="capture-safety-description"><div className="capture-safety-icon" aria-hidden="true"><ShieldCheck size={33} weight="fill" /><i /></div><span>Safe connection</span><h2 id="capture-safety-title">TCG Live is already connected</h2><p id="capture-safety-description">Trace can’t safely tell whether a match is active. It won’t interrupt your connection or install an update.</p><div className="capture-safety-waiting"><i aria-hidden="true" /><span><strong>In a match? Finish playing first.</strong><small>Already on Home? Quit TCG Live, leave Trace open until it says Ready, then reopen TCG Live.</small></span></div><div className="modal-actions"><button type="button" onClick={() => setSafetyDismissed(true)}>Continue reviewing</button><button type="button" onClick={openSettings}>Open Settings</button></div></section></div>}
-      {!sharedMode && showSetup && <CaptureSetupModal onClose={closeSetup} onDismiss={dismissSetup} environment={environment} onCapture={capture => setEnvironment(current => ({ ...current, capture }))} />}
+      {!sharedMode && showSetup && <CaptureSetupModal onClose={closeSetup} onDismiss={dismissSetup} environment={environment} onCapture={applyCaptureStatus} />}
       {!sharedMode && upgrade && <ArchiveUpgradeModal onRefresh={refreshMembership} feature={upgrade.feature} preview={upgradePreview} onClose={() => setUpgrade(null)} onLink={() => { upgradeAfterLink.current = upgrade.summary || null; setUpgrade(null); openSettings(); }} />}
-      {!sharedMode && showSettings && <UpdateSettingsModal onClose={() => setShowSettings(false)} version={appVersion}>{isTauri() && <><BackgroundSettings environment={environment} />{accountSettings}</>}</UpdateSettingsModal>}
+      {!sharedMode && showSettings && <UpdateSettingsModal onClose={() => setShowSettings(false)} version={appVersion}>{isTauri() && <><BackgroundSettings environment={environment} onCapture={applyCaptureStatus} />{accountSettings}</>}</UpdateSettingsModal>}
       {shareUrl && <div className="modal-backdrop share-modal-backdrop"><div className="share-modal" role="dialog" aria-modal="true" aria-labelledby="share-match-title"><div className="modal-title"><div><span>Ready to send</span><h2 id="share-match-title">Share this match</h2></div><button type="button" onClick={() => setShareUrl(null)} aria-label="Close share dialog"><X size={21} weight="bold" /></button></div><p>Anyone with this link can click through the replay in their browser.</p><div className="share-link-row"><input value={shareUrl} readOnly aria-label="Share link" onFocus={(event) => event.currentTarget.select()} /><button className="primary" type="button" onClick={() => void copyShareUrl(shareUrl)}><Copy size={16} weight="bold" />Copy link</button></div></div></div>}
       <ReviewOverlay inspector={inspector} catalog={cardCatalog} onClose={() => setInspector(null)} onInspectCard={openCard} />
       {!sharedMode && !showSetup && updateNotice}
